@@ -67,6 +67,8 @@ pub enum ReadMessage {
     AudioAdded(models::AudioAdded),
     /// The EndOfTranscript enum variant
     EndOfTranscript(models::EndOfTranscript),
+    /// The EndOfUtterance enum variant — fired when the STT engine detects silence / end of a spoken utterance
+    EndOfUtterance(models::EndOfUtterance),
 }
 
 /// Struct which is passed into start (and then start_recognition) to configure the realtime session.
@@ -128,6 +130,8 @@ pub struct RealtimeSession {
     auth_token: String,
     rt_url: String,
     internal_message_sender: UnboundedSender<ReadMessage>,
+    force_eou_tx: UnboundedSender<()>,
+    force_eou_rx: Option<UnboundedReceiver<()>>,
 }
 
 impl RealtimeSession {
@@ -149,6 +153,7 @@ impl RealtimeSession {
         rt_url: Option<String>,
     ) -> Result<(Self, UnboundedReceiver<ReadMessage>)> {
         let (channel_sender, channel_receiver) = unbounded_channel::<ReadMessage>();
+        let (force_eou_tx, force_eou_rx) = unbounded_channel::<()>();
         let mut url = DEFAULT_RT_URL.to_owned();
         if let Some(temp_url) = rt_url {
             url = temp_url
@@ -158,8 +163,33 @@ impl RealtimeSession {
             auth_token,
             rt_url: formatted_url,
             internal_message_sender: channel_sender,
+            force_eou_tx,
+            force_eou_rx: Some(force_eou_rx),
         };
         Ok((sesh, channel_receiver))
+    }
+
+    /// Sends a `ForceEndOfUtterance` message to the server while a session started with [`run`] is active.
+    ///
+    /// This signals the server to finalize the current utterance immediately and flush the final
+    /// transcript early, without waiting for natural silence detection.
+    ///
+    /// This method is safe to call from a separate task concurrently with [`run`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`run`] has not been called yet, or if the session has already ended.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let (mut session, mut rx) = RealtimeSession::new(api_key, None).unwrap();
+    /// // In a separate task: session.force_end_of_utterance().unwrap();
+    /// ```
+    pub fn force_end_of_utterance(&self) -> Result<()> {
+        self.force_eou_tx.send(()).map_err(|_| {
+            anyhow::anyhow!("force_end_of_utterance: session has ended or run() was not called")
+        })
     }
 
     /// connect is an internal function that handles the TCP handshake, TLS handshake and websocket handshake
@@ -322,9 +352,13 @@ impl RealtimeSession {
         self.wait_for_start(&mut sock_receiver, &self.internal_message_sender.clone())
             .await?;
 
+        let force_eou_rx = self.force_eou_rx.take().ok_or_else(|| {
+            anyhow::anyhow!("run() has already been called on this session")
+        })?;
+
         let sender = &self.internal_message_sender.clone();
         let process_messages = { RealtimeSession::process_messages(sock_receiver, sender) };
-        let send_audio = { sock_sender.send_audio(reader) };
+        let send_audio = { sock_sender.send_audio(reader, force_eou_rx) };
 
         pin_mut!(process_messages, send_audio);
         let (messages_res, audio_res) = join!(process_messages, send_audio);
@@ -407,29 +441,76 @@ impl SenderWrapper {
     async fn send_audio<R: AsyncReadExt + std::marker::Send + std::marker::Unpin + 'static>(
         &mut self,
         mut reader: R,
+        mut force_eou_rx: UnboundedReceiver<()>,
     ) -> Result<()> {
         let mut buffer = vec![0u8; 8192];
+        let mut eou_channel_open = true;
         loop {
-            debug!("reading audio data");
-            match reader.read(&mut buffer).await {
-                Ok(no) => {
-                    if no == 0 {
+            if eou_channel_open {
+                tokio::select! {
+                    signal = force_eou_rx.recv() => {
+                        match signal {
+                            Some(_) => {
+                                debug!("ForceEndOfUtterance signal received, sending to server");
+                                self.send_force_end_of_utterance().await?;
+                            }
+                            None => {
+                                // Sender was dropped — stop polling this channel
+                                eou_channel_open = false;
+                            }
+                        }
+                    }
+                    result = reader.read(&mut buffer) => {
+                        match result {
+                            Ok(0) => {
+                                info!("Reader was empty, closing stream");
+                                self.send_close(self.last_seq_no).await?;
+                                return Ok(());
+                            }
+                            Ok(no) => {
+                                debug!("Sending audio length {no}");
+                                let tu_message = Message::from(&buffer[..no]);
+                                self.send_message(tu_message).await?;
+                                self.last_seq_no += 1;
+                            }
+                            Err(_) => {
+                                info!("encountered an error reading audio data, closing the stream");
+                                self.send_close(self.last_seq_no).await?;
+                            }
+                        }
+                    }
+                }
+            } else {
+                debug!("reading audio data");
+                match reader.read(&mut buffer).await {
+                    Ok(0) => {
                         info!("Reader was empty, closing stream");
                         self.send_close(self.last_seq_no).await?;
                         return Ok(());
-                    } else {
+                    }
+                    Ok(no) => {
                         debug!("Sending audio length {no}");
                         let tu_message = Message::from(&buffer[..no]);
                         self.send_message(tu_message).await?;
                         self.last_seq_no += 1;
                     }
+                    Err(_) => {
+                        info!("encountered an error reading audio data, closing the stream");
+                        self.send_close(self.last_seq_no).await?;
+                    }
                 }
-                Err(_) => {
-                    info!("encountered an error reading audio data, closing the stream");
-                    self.send_close(self.last_seq_no).await?;
-                }
-            };
+            }
         }
+    }
+
+    async fn send_force_end_of_utterance(&mut self) -> Result<()> {
+        let message = models::ForceEndOfUtterance::new(
+            models::force_end_of_utterance::Message::ForceEndOfUtterance,
+        );
+        let serialised_msg = serde_json::to_string(&message)?;
+        let ws_message = Message::from(serialised_msg);
+        debug!("sending ForceEndOfUtterance message");
+        self.send_message(ws_message).await
     }
 
     async fn send_message(&mut self, message: Message) -> Result<()> {
